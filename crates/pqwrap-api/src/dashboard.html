@@ -30,28 +30,34 @@
       <div>
         <h1 style="margin:0;font-size:24px;">PQWrap Control Plane</h1>
         <p style="margin:6px 0 0;color:#94a3b8;font-size:14px;">
-          Zero-Knowledge Post-Quantum Envelope Re-Wrapper (X25519 + ML-KEM-768 + ML-DSA-65) &amp; Blind-Index Search
+          Zero-Knowledge PQC Envelope Re-Wrapper (X25519 + ML-KEM-768 + ML-DSA-65) &amp; Blind-Index Search
         </p>
       </div>
-      <div style="display:flex;align-items:center;gap:10px;">
-        <input id="tenantId" value="acme-corp" placeholder="tenant_id" style="width:180px;" />
-        <button onclick="provisionTenant()">Connect / Provision</button>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <input id="tenantId" value="acme-corp" placeholder="tenant_id" style="width:150px;" />
+        <input id="apiKey" type="password" placeholder="Bearer API Key (pqw_...)" style="width:210px;" />
+        <button onclick="provisionTenant()">Provision</button>
+        <button onclick="refreshTenant()" class="teal">Connect</button>
         <span id="provStatus" style="font-size:12px;color:#34d399;"></span>
       </div>
     </div>
 
     <section class="grid-4">
       <div class="card"><div class="label">Re-Wrapped Objects</div><div id="mRewrapped" class="metric">0</div></div>
-      <div class="card"><div class="label">PQENV1 Header Bytes</div><div id="mBytes" class="metric">0 B</div></div>
+      <div class="card"><div class="label">Bandwidth Saved</div><div id="mSaved" class="metric">0 MB</div></div>
       <div class="card"><div class="label">Blind-Indexed Docs</div><div id="mIndexed" class="metric">0</div></div>
       <div class="card"><div class="label">Blind Search Queries</div><div id="mQueries" class="metric">0</div></div>
     </section>
 
     <section class="grid-2">
-      <form onsubmit="rewrapObject(event)" class="card" style="display:flex;flex-direction:column;gap:12px;">
+      <form onsubmit="rewrapObject(event)" class="card" style="display:flex;flex-direction:column;gap:10px;">
         <h2 style="margin:0;font-size:16px;">In-Place PQC Envelope Re-Wrap</h2>
-        <input id="objKey" value="s3://acme-archive/2026/contract.pdf" placeholder="S3 Object Key" />
-        <input id="objSize" value="104857600" placeholder="Payload Size (bytes)" />
+        <input id="objKey" value="s3://acme-archive/2026/contract.pdf" placeholder="Object Key" />
+        <input id="objSize" value="104857600" placeholder="Payload Size (bytes, envelope-only mode)" />
+        <div style="display:flex;gap:8px;">
+          <input id="s3Bucket" placeholder="S3 Bucket (optional for live S3)" />
+          <input id="s3Endpoint" placeholder="S3 Endpoint (e.g. http://127.0.0.1:9000)" />
+        </div>
         <button type="submit">Upgrade Envelope to PQENV1</button>
         <div id="rewrapMsg" style="font-size:13px;color:#38bdf8;"></div>
       </form>
@@ -79,7 +85,7 @@
             <tr><th>Object Key</th><th>Pre-Migration</th><th>Post-Migration</th><th>Header</th><th>ML-DSA-65 Sig</th></tr>
           </thead>
           <tbody id="cbomBody">
-            <tr><td colspan="5" style="color:#64748b;">Connect/Provision a tenant to begin.</td></tr>
+            <tr><td colspan="5" style="color:#64748b;">Provision or Connect a tenant to begin.</td></tr>
           </tbody>
         </table>
       </div>
@@ -88,18 +94,24 @@
 
   <script>
     const tid = () => encodeURIComponent(document.getElementById("tenantId").value.trim() || "acme-corp");
+    const authHeaders = () => ({
+      "authorization": `Bearer ${document.getElementById("apiKey").value.trim()}`
+    });
 
     async function refreshTenant() {
       const [uRes, cRes] = await Promise.all([
-        fetch(`/v1/tenants/${tid()}/usage`),
-        fetch(`/v1/tenants/${tid()}/cbom`),
+        fetch(`/v1/tenants/${tid()}/usage`, { headers: authHeaders() }),
+        fetch(`/v1/tenants/${tid()}/cbom`, { headers: authHeaders() }),
       ]);
       if (uRes.ok) {
         const u = await uRes.json();
         document.getElementById("mRewrapped").textContent = u.rewrapped_objects;
-        document.getElementById("mBytes").textContent = `${u.header_bytes_written} B`;
+        document.getElementById("mSaved").textContent = `${(u.bytes_saved / (1024 * 1024)).toFixed(2)} MB`;
         document.getElementById("mIndexed").textContent = u.indexed_documents;
         document.getElementById("mQueries").textContent = u.search_queries;
+        document.getElementById("provStatus").textContent = "Authenticated";
+      } else {
+        document.getElementById("provStatus").textContent = `Auth Error (${uRes.status})`;
       }
       if (cRes.ok) {
         const rows = await cRes.json();
@@ -124,25 +136,31 @@
       const res = await fetch(`/v1/tenants/${tid()}/provision`, { method: "POST" });
       if (res.ok) {
         const d = await res.json();
-        document.getElementById("provStatus").textContent = `Active (ns: ${d.namespace_hash_hex.slice(0, 12)}...)`;
+        document.getElementById("apiKey").value = d.api_key;
+        document.getElementById("provStatus").textContent = `Provisioned (ns: ${d.namespace_hash_hex.slice(0, 10)}...)`;
         await refreshTenant();
+      } else {
+        document.getElementById("provStatus").textContent = await res.text();
       }
     }
 
     async function rewrapObject(e) {
       e.preventDefault();
+      const bucket = document.getElementById("s3Bucket").value.trim();
+      const endpoint = document.getElementById("s3Endpoint").value.trim();
       const res = await fetch(`/v1/tenants/${tid()}/rewrap`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { ...authHeaders(), "content-type": "application/json" },
         body: JSON.stringify({
           object_key: document.getElementById("objKey").value,
           payload_size_bytes: Number(document.getElementById("objSize").value) || 10485760,
-          payload_digest_hex: "aa".repeat(32),
+          bucket: bucket || null,
+          endpoint_url: endpoint || null,
         }),
       });
       if (res.ok) {
         const d = await res.json();
-        document.getElementById("rewrapMsg").textContent = `Re-wrapped in PQENV1 (${d.header_bytes} B header, ML-DSA-65 signed)`;
+        document.getElementById("rewrapMsg").textContent = `[${d.mode}] ${d.header_bytes} B header, ${d.bytes_saved} B saved`;
         await refreshTenant();
       } else {
         document.getElementById("rewrapMsg").textContent = await res.text();
@@ -153,7 +171,7 @@
       e.preventDefault();
       await fetch(`/v1/tenants/${tid()}/index`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { ...authHeaders(), "content-type": "application/json" },
         body: JSON.stringify({
           object_key: document.getElementById("docKey").value,
           text: document.getElementById("docText").value,
@@ -165,7 +183,7 @@
     async function searchDocs(e) {
       e.preventDefault();
       const q = encodeURIComponent(document.getElementById("searchQ").value);
-      const res = await fetch(`/v1/tenants/${tid()}/search?q=${q}`);
+      const res = await fetch(`/v1/tenants/${tid()}/search?q=${q}`, { headers: authHeaders() });
       if (res.ok) {
         const d = await res.json();
         const hits = d.hits || [];
