@@ -23,6 +23,12 @@ enum Commands {
         endpoint: String,
         #[arg(long, default_value = "pqwrap-bench")]
         bucket: String,
+        #[arg(long, default_value = "us-east-1")]
+        region: String,
+        #[arg(long)]
+        access_key: Option<String>,
+        #[arg(long)]
+        secret_key: Option<String>,
         #[arg(long, default_value = "local-default")]
         tenant: String,
         #[arg(long, default_value = "results/migration_bench.json")]
@@ -104,6 +110,9 @@ async fn main() -> Result<()> {
         Commands::BenchMigration {
             endpoint,
             bucket,
+            region,
+            access_key,
+            secret_key,
             tenant,
             out,
             include_1gb,
@@ -111,8 +120,17 @@ async fn main() -> Result<()> {
             if let Some(parent) = out.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let mut cfg = S3Config::local_minio();
-            cfg.endpoint_url = Some(endpoint);
+            let cfg = S3Config {
+                endpoint_url: Some(endpoint),
+                region,
+                access_key: access_key
+                    .or_else(|| std::env::var("AWS_ACCESS_KEY_ID").ok())
+                    .unwrap_or_else(|| "pqwrapadmin".to_string()),
+                secret_key: secret_key
+                    .or_else(|| std::env::var("AWS_SECRET_ACCESS_KEY").ok())
+                    .unwrap_or_else(|| "pqwrapsecretpassword".to_string()),
+                force_path_style: true,
+            };
             let adapter = S3StorageAdapter::connect(&cfg).await;
             adapter.ensure_bucket(&bucket).await?;
 
