@@ -1,49 +1,37 @@
-use std::collections::HashMap;
+pub mod auth;
+pub mod store;
+
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Html;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use pqwrap_core::{
-    CbomRecord, HybridKemKeyPair, SecretBytes, SigningKeyPair, TenantContext, wrap_dek_pqc,
-};
+use pqwrap_core::{CbomRecord, SecretBytes, wrap_dek_pqc};
 use pqwrap_search::{BlindIndexStore, extract_tokens};
+use pqwrap_storage::{S3Config, S3StorageAdapter};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 
-/// Per-tenant cryptographic bundle & usage metering state.
-pub struct TenantBundle {
-    pub context: TenantContext,
-    pub hybrid_kp: HybridKemKeyPair,
-    pub sign_kp: SigningKeyPair,
-    pub k_index: SecretBytes<32>,
-    pub cbom_logs: Vec<CbomRecord>,
-    pub usage: TenantUsage,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct TenantUsage {
-    pub tenant_id: String,
-    pub rewrapped_objects: u64,
-    pub header_bytes_written: u64,
-    pub indexed_documents: u64,
-    pub search_queries: u64,
-}
+use crate::auth::{extract_bearer, generate_api_key, hash_api_key};
+use crate::store::{ControlPlaneStore, TenantUsage, UnsealedTenant};
 
 pub struct AppState {
-    pub tenants: RwLock<HashMap<String, TenantBundle>>,
+    pub control_store: ControlPlaneStore,
     pub search_store: BlindIndexStore,
 }
 
 impl AppState {
     pub fn open(index_db_path: impl AsRef<Path>) -> anyhow::Result<Arc<Self>> {
-        let search_store = BlindIndexStore::open(index_db_path)?;
+        let index_path = index_db_path.as_ref();
+        let control_path = index_path.with_extension("control.rdb");
+        let search_store = BlindIndexStore::open(index_path)?;
+        let control_store = ControlPlaneStore::open(&control_path)?;
         Ok(Arc::new(Self {
-            tenants: RwLock::new(HashMap::new()),
+            control_store,
             search_store,
         }))
     }
@@ -59,6 +47,7 @@ struct HealthResponse {
 struct ProvisionResponse {
     tenant_id: String,
     namespace_hash_hex: String,
+    api_key: String,
     status: &'static str,
 }
 
@@ -90,16 +79,35 @@ struct SearchResponse {
 #[derive(Deserialize)]
 pub struct RewrapRequest {
     pub object_key: String,
-    pub payload_size_bytes: u64,
-    pub payload_digest_hex: String,
+    #[serde(default)]
+    pub payload_size_bytes: Option<u64>,
+    #[serde(default)]
+    pub payload_digest_hex: Option<String>,
+    #[serde(default)]
+    pub bucket: Option<String>,
+    #[serde(default)]
+    pub endpoint_url: Option<String>,
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default)]
+    pub access_key: Option<String>,
+    #[serde(default)]
+    pub secret_key: Option<String>,
 }
 
 #[derive(Serialize)]
 struct RewrapResponse {
     tenant_id: String,
     object_key: String,
+    mode: &'static str,
     header_bytes: usize,
+    bytes_transferred: u64,
+    bytes_saved: u64,
     cbom: CbomRecord,
+}
+
+async fn dashboard() -> Html<&'static str> {
+    Html(include_str!("dashboard.html"))
 }
 
 async fn health() -> Json<HealthResponse> {
@@ -109,64 +117,84 @@ async fn health() -> Json<HealthResponse> {
     })
 }
 
+fn authenticate_tenant(
+    state: &AppState,
+    tenant_id: &str,
+    headers: &HeaderMap,
+) -> Result<UnsealedTenant, (StatusCode, String)> {
+    let token = extract_bearer(headers)?;
+    let tenant = state
+        .control_store
+        .load_tenant(tenant_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, format!("unknown tenant: {tenant_id}")))?;
+
+    if hash_api_key(token) != tenant.api_key_sha3_hex {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "API key does not match tenant".to_string(),
+        ));
+    }
+    Ok(tenant)
+}
+
 async fn provision_tenant(
     State(state): State<Arc<AppState>>,
     AxumPath(tenant_id): AxumPath<String>,
-) -> (StatusCode, Json<ProvisionResponse>) {
-    let mut salt = [0u8; 32];
-    let mut k_idx = [0u8; 32];
-    OsRng.fill_bytes(&mut salt);
-    OsRng.fill_bytes(&mut k_idx);
+) -> Result<(StatusCode, Json<ProvisionResponse>), (StatusCode, String)> {
+    let exists = state
+        .control_store
+        .tenant_exists(&tenant_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if exists {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("tenant '{tenant_id}' is already provisioned"),
+        ));
+    }
 
-    let ctx = TenantContext::new(tenant_id.clone(), salt);
-    let ns_hex = hex::encode(ctx.namespace_hash());
+    let api_key = generate_api_key();
+    let api_key_hash = hash_api_key(&api_key);
+    let tenant = state
+        .control_store
+        .create_tenant(&tenant_id, api_key_hash)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    let mut tenants = state.tenants.write().unwrap();
-    tenants.entry(tenant_id.clone()).or_insert_with(|| TenantBundle {
-        context: ctx,
-        hybrid_kp: HybridKemKeyPair::generate(),
-        sign_kp: SigningKeyPair::generate(),
-        k_index: SecretBytes(k_idx),
-        cbom_logs: Vec::new(),
-        usage: TenantUsage {
-            tenant_id: tenant_id.clone(),
-            ..Default::default()
-        },
-    });
-
-    (
+    let ns_hex = hex::encode(tenant.context.namespace_hash());
+    Ok((
         StatusCode::CREATED,
         Json(ProvisionResponse {
             tenant_id,
             namespace_hash_hex: ns_hex,
+            api_key,
             status: "provisioned",
         }),
-    )
+    ))
 }
 
 async fn index_document(
     State(state): State<Arc<AppState>>,
     AxumPath(tenant_id): AxumPath<String>,
+    headers: HeaderMap,
     Json(req): Json<IndexRequest>,
 ) -> Result<Json<IndexResponse>, (StatusCode, String)> {
+    let tenant = authenticate_tenant(&state, &tenant_id, &headers)?;
     let toks = extract_tokens(&req.text);
     let count = toks.len();
-
-    let mut tenants = state.tenants.write().unwrap();
-    let bundle = tenants
-        .get_mut(&tenant_id)
-        .ok_or((StatusCode::NOT_FOUND, format!("unknown tenant: {tenant_id}")))?;
 
     state
         .search_store
         .index_batch(
-            &bundle.context,
-            &bundle.k_index,
+            &tenant.context,
+            &tenant.k_index,
             &[(req.object_key.as_str(), toks)],
         )
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    bundle.usage.indexed_documents += 1;
+    state
+        .control_store
+        .update_usage(&tenant_id, |u| u.indexed_documents += 1)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     Ok(Json(IndexResponse {
         tenant_id,
@@ -178,19 +206,20 @@ async fn index_document(
 async fn search_documents(
     State(state): State<Arc<AppState>>,
     AxumPath(tenant_id): AxumPath<String>,
+    headers: HeaderMap,
     Query(params): Query<SearchParams>,
 ) -> Result<Json<SearchResponse>, (StatusCode, String)> {
-    let mut tenants = state.tenants.write().unwrap();
-    let bundle = tenants
-        .get_mut(&tenant_id)
-        .ok_or((StatusCode::NOT_FOUND, format!("unknown tenant: {tenant_id}")))?;
+    let tenant = authenticate_tenant(&state, &tenant_id, &headers)?;
 
     let hits = state
         .search_store
-        .search_query(&bundle.context, &bundle.k_index, &params.q)
+        .search_query(&tenant.context, &tenant.k_index, &params.q)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
 
-    bundle.usage.search_queries += 1;
+    state
+        .control_store
+        .update_usage(&tenant_id, |u| u.search_queries += 1)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     Ok(Json(SearchResponse {
         tenant_id,
@@ -202,9 +231,76 @@ async fn search_documents(
 async fn rewrap_object(
     State(state): State<Arc<AppState>>,
     AxumPath(tenant_id): AxumPath<String>,
+    headers: HeaderMap,
     Json(req): Json<RewrapRequest>,
 ) -> Result<Json<RewrapResponse>, (StatusCode, String)> {
-    let digest_bytes = hex::decode(&req.payload_digest_hex)
+    let tenant = authenticate_tenant(&state, &tenant_id, &headers)?;
+
+    if let Some(bucket) = req.bucket.filter(|b| !b.trim().is_empty()) {
+        let mut cfg = S3Config::local_minio();
+        if let Some(ep) = req
+            .endpoint_url
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| std::env::var("PQWRAP_S3_ENDPOINT").ok())
+        {
+            cfg.endpoint_url = Some(ep);
+        }
+        if let Some(reg) = req.region.filter(|s| !s.trim().is_empty()) {
+            cfg.region = reg;
+        }
+        if let Some(ak) = req.access_key.filter(|s| !s.trim().is_empty()) {
+            cfg.access_key = ak;
+        }
+        if let Some(sk) = req.secret_key.filter(|s| !s.trim().is_empty()) {
+            cfg.secret_key = sk;
+        }
+
+        let adapter = S3StorageAdapter::connect(&cfg).await;
+        let metrics = adapter
+            .rewrap_in_place(
+                &bucket,
+                &req.object_key,
+                &tenant.context,
+                &tenant.legacy_rsa,
+                &tenant.hybrid_kp.public_keys(),
+                Some(&tenant.sign_kp.sk),
+            )
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+
+        let bytes_transferred = metrics.transfer.total_bytes();
+        let bytes_saved = metrics.object_size_bytes.saturating_sub(bytes_transferred);
+        let header_bytes = metrics.cbom.header_bytes_written;
+
+        state
+            .control_store
+            .append_cbom(&tenant_id, &metrics.cbom)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        state
+            .control_store
+            .update_usage(&tenant_id, |u| {
+                u.rewrapped_objects += 1;
+                u.header_bytes_written += header_bytes as u64;
+                u.bytes_saved += bytes_saved;
+            })
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+        return Ok(Json(RewrapResponse {
+            tenant_id,
+            object_key: req.object_key,
+            mode: "live-s3-inplace",
+            header_bytes,
+            bytes_transferred,
+            bytes_saved,
+            cbom: metrics.cbom,
+        }));
+    }
+
+    // Envelope-only mode (when no S3 bucket is specified)
+    let digest_hex = req
+        .payload_digest_hex
+        .unwrap_or_else(|| "aa".repeat(32));
+    let digest_bytes = hex::decode(&digest_hex)
         .map_err(|_| (StatusCode::BAD_REQUEST, "invalid payload_digest_hex".to_string()))?;
     if digest_bytes.len() != 32 {
         return Err((
@@ -218,17 +314,12 @@ async fn rewrap_object(
     let mut dek = [0u8; 32];
     OsRng.fill_bytes(&mut dek);
 
-    let mut tenants = state.tenants.write().unwrap();
-    let bundle = tenants
-        .get_mut(&tenant_id)
-        .ok_or((StatusCode::NOT_FOUND, format!("unknown tenant: {tenant_id}")))?;
-
     let hdr = wrap_dek_pqc(
         &SecretBytes(dek),
         digest,
-        &bundle.context,
-        &bundle.hybrid_kp.public_keys(),
-        Some(&bundle.sign_kp.sk),
+        &tenant.context,
+        &tenant.hybrid_kp.public_keys(),
+        Some(&tenant.sign_kp.sk),
     )
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
@@ -238,7 +329,7 @@ async fn rewrap_object(
         .unwrap_or_default()
         .as_secs();
     let mut cbom = CbomRecord::new(
-        &bundle.context,
+        &tenant.context,
         &req.object_key,
         "RSA-2048-OAEP+AES-256-GCM",
         "X25519+ML-KEM-768+AES-256-GCM+ML-DSA-65",
@@ -246,19 +337,32 @@ async fn rewrap_object(
         header_bytes,
         ts,
     );
-    cbom.sign(&bundle.sign_kp.sk)
+    cbom.sign(&tenant.sign_kp.sk)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    bundle.cbom_logs.push(cbom.clone());
-    bundle.usage.rewrapped_objects += 1;
-    bundle.usage.header_bytes_written += header_bytes as u64;
+    let payload_size = req.payload_size_bytes.unwrap_or(10_485_760);
+    let bytes_saved = payload_size.saturating_sub(header_bytes as u64);
 
-    let _ = req.payload_size_bytes;
+    state
+        .control_store
+        .append_cbom(&tenant_id, &cbom)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    state
+        .control_store
+        .update_usage(&tenant_id, |u| {
+            u.rewrapped_objects += 1;
+            u.header_bytes_written += header_bytes as u64;
+            u.bytes_saved += bytes_saved;
+        })
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     Ok(Json(RewrapResponse {
         tenant_id,
         object_key: req.object_key,
+        mode: "envelope-only",
         header_bytes,
+        bytes_transferred: header_bytes as u64,
+        bytes_saved,
         cbom,
     }))
 }
@@ -266,27 +370,27 @@ async fn rewrap_object(
 async fn get_cbom(
     State(state): State<Arc<AppState>>,
     AxumPath(tenant_id): AxumPath<String>,
+    headers: HeaderMap,
 ) -> Result<Json<Vec<CbomRecord>>, (StatusCode, String)> {
-    let tenants = state.tenants.read().unwrap();
-    let bundle = tenants
-        .get(&tenant_id)
-        .ok_or((StatusCode::NOT_FOUND, format!("unknown tenant: {tenant_id}")))?;
-    Ok(Json(bundle.cbom_logs.clone()))
+    let _tenant = authenticate_tenant(&state, &tenant_id, &headers)?;
+    let logs = state
+        .control_store
+        .list_cbom(&tenant_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(logs))
 }
 
 async fn get_usage(
     State(state): State<Arc<AppState>>,
     AxumPath(tenant_id): AxumPath<String>,
+    headers: HeaderMap,
 ) -> Result<Json<TenantUsage>, (StatusCode, String)> {
-    let tenants = state.tenants.read().unwrap();
-    let bundle = tenants
-        .get(&tenant_id)
-        .ok_or((StatusCode::NOT_FOUND, format!("unknown tenant: {tenant_id}")))?;
-    Ok(Json(bundle.usage.clone()))
-}
-
-async fn dashboard() -> Html<&'static str> {
-    Html(include_str!("dashboard.html"))
+    let _tenant = authenticate_tenant(&state, &tenant_id, &headers)?;
+    let usage = state
+        .control_store
+        .get_usage(&tenant_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(usage))
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
