@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PQWrap — Zero-Knowledge PQC Control Plane</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #090d16; color: #e2e8f0; }
+    main { max-width: 1120px; margin: 0 auto; padding: 32px 20px; }
+    .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 28px; flex-wrap: wrap; gap: 16px; }
+    .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; margin-bottom: 24px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 20px; margin-bottom: 24px; }
+    .card { background: #111827; border: 1px solid #1f2937; border-radius: 12px; padding: 20px; }
+    .label { color: #94a3b8; font-size: 13px; }
+    .metric { font-size: 28px; font-weight: 700; margin-top: 8px; }
+    input { width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid #374151; background: #0b1120; color: #f8fafc; font-size: 14px; }
+    button { padding: 10px 16px; border-radius: 8px; border: none; background: #2563eb; color: #fff; font-weight: 600; cursor: pointer; font-size: 14px; }
+    button.teal { background: #0f766e; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { padding: 8px 6px; text-align: left; border-bottom: 1px solid #1f2937; }
+    th { color: #94a3b8; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="header">
+      <div>
+        <h1 style="margin:0;font-size:24px;">PQWrap Control Plane</h1>
+        <p style="margin:6px 0 0;color:#94a3b8;font-size:14px;">
+          Zero-Knowledge Post-Quantum Envelope Re-Wrapper (X25519 + ML-KEM-768 + ML-DSA-65) &amp; Blind-Index Search
+        </p>
+      </div>
+      <div style="display:flex;align-items:center;gap:10px;">
+        <input id="tenantId" value="acme-corp" placeholder="tenant_id" style="width:180px;" />
+        <button onclick="provisionTenant()">Connect / Provision</button>
+        <span id="provStatus" style="font-size:12px;color:#34d399;"></span>
+      </div>
+    </div>
+
+    <section class="grid-4">
+      <div class="card"><div class="label">Re-Wrapped Objects</div><div id="mRewrapped" class="metric">0</div></div>
+      <div class="card"><div class="label">PQENV1 Header Bytes</div><div id="mBytes" class="metric">0 B</div></div>
+      <div class="card"><div class="label">Blind-Indexed Docs</div><div id="mIndexed" class="metric">0</div></div>
+      <div class="card"><div class="label">Blind Search Queries</div><div id="mQueries" class="metric">0</div></div>
+    </section>
+
+    <section class="grid-2">
+      <form onsubmit="rewrapObject(event)" class="card" style="display:flex;flex-direction:column;gap:12px;">
+        <h2 style="margin:0;font-size:16px;">In-Place PQC Envelope Re-Wrap</h2>
+        <input id="objKey" value="s3://acme-archive/2026/contract.pdf" placeholder="S3 Object Key" />
+        <input id="objSize" value="104857600" placeholder="Payload Size (bytes)" />
+        <button type="submit">Upgrade Envelope to PQENV1</button>
+        <div id="rewrapMsg" style="font-size:13px;color:#38bdf8;"></div>
+      </form>
+
+      <div class="card" style="display:flex;flex-direction:column;gap:14px;">
+        <h2 style="margin:0;font-size:16px;">Tenant-Isolated Blind-Index Search (HMAC-SHA3-256)</h2>
+        <form onsubmit="indexDoc(event)" style="display:flex;flex-direction:column;gap:8px;">
+          <input id="docKey" value="s3://acme-archive/2026/contract.pdf" placeholder="Object Key" />
+          <input id="docText" value="invoice 2026 confidential approved" placeholder="Keywords / Metadata" />
+          <button type="submit" class="teal">Index Blind Tokens</button>
+        </form>
+        <form onsubmit="searchDocs(event)" style="display:flex;gap:8px;">
+          <input id="searchQ" value="invoice AND 2026 NOT draft" placeholder="invoice AND 2026 NOT draft" />
+          <button type="submit">Search</button>
+        </form>
+        <div id="searchHits" style="font-size:13px;color:#cbd5e1;">Hits (0): None</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2 style="margin:0 0 12px;font-size:16px;">Cryptographic Bill of Materials (CBOM) Audit Ledger</h2>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr><th>Object Key</th><th>Pre-Migration</th><th>Post-Migration</th><th>Header</th><th>ML-DSA-65 Sig</th></tr>
+          </thead>
+          <tbody id="cbomBody">
+            <tr><td colspan="5" style="color:#64748b;">Connect/Provision a tenant to begin.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const tid = () => encodeURIComponent(document.getElementById("tenantId").value.trim() || "acme-corp");
+
+    async function refreshTenant() {
+      const [uRes, cRes] = await Promise.all([
+        fetch(`/v1/tenants/${tid()}/usage`),
+        fetch(`/v1/tenants/${tid()}/cbom`),
+      ]);
+      if (uRes.ok) {
+        const u = await uRes.json();
+        document.getElementById("mRewrapped").textContent = u.rewrapped_objects;
+        document.getElementById("mBytes").textContent = `${u.header_bytes_written} B`;
+        document.getElementById("mIndexed").textContent = u.indexed_documents;
+        document.getElementById("mQueries").textContent = u.search_queries;
+      }
+      if (cRes.ok) {
+        const rows = await cRes.json();
+        const tbody = document.getElementById("cbomBody");
+        if (!rows.length) {
+          tbody.innerHTML = '<tr><td colspan="5" style="color:#64748b;">No re-wrap proofs recorded yet.</td></tr>';
+        } else {
+          tbody.innerHTML = rows.map(r => `
+            <tr>
+              <td class="mono">${r.object_key}</td>
+              <td>${r.pre_algorithm}</td>
+              <td style="color:#34d399;">${r.post_algorithm}</td>
+              <td>${r.header_bytes_written} B</td>
+              <td class="mono">${r.mldsa65_signature_hex ? r.mldsa65_signature_hex.slice(0, 18) + "..." : "unsigned"}</td>
+            </tr>
+          `).join("");
+        }
+      }
+    }
+
+    async function provisionTenant() {
+      const res = await fetch(`/v1/tenants/${tid()}/provision`, { method: "POST" });
+      if (res.ok) {
+        const d = await res.json();
+        document.getElementById("provStatus").textContent = `Active (ns: ${d.namespace_hash_hex.slice(0, 12)}...)`;
+        await refreshTenant();
+      }
+    }
+
+    async function rewrapObject(e) {
+      e.preventDefault();
+      const res = await fetch(`/v1/tenants/${tid()}/rewrap`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          object_key: document.getElementById("objKey").value,
+          payload_size_bytes: Number(document.getElementById("objSize").value) || 10485760,
+          payload_digest_hex: "aa".repeat(32),
+        }),
+      });
+      if (res.ok) {
+        const d = await res.json();
+        document.getElementById("rewrapMsg").textContent = `Re-wrapped in PQENV1 (${d.header_bytes} B header, ML-DSA-65 signed)`;
+        await refreshTenant();
+      } else {
+        document.getElementById("rewrapMsg").textContent = await res.text();
+      }
+    }
+
+    async function indexDoc(e) {
+      e.preventDefault();
+      await fetch(`/v1/tenants/${tid()}/index`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          object_key: document.getElementById("docKey").value,
+          text: document.getElementById("docText").value,
+        }),
+      });
+      await refreshTenant();
+    }
+
+    async function searchDocs(e) {
+      e.preventDefault();
+      const q = encodeURIComponent(document.getElementById("searchQ").value);
+      const res = await fetch(`/v1/tenants/${tid()}/search?q=${q}`);
+      if (res.ok) {
+        const d = await res.json();
+        const hits = d.hits || [];
+        document.getElementById("searchHits").textContent = `Hits (${hits.length}): ${hits.length ? hits.join(", ") : "None"}`;
+        await refreshTenant();
+      }
+    }
+  </script>
+</body>
+</html>

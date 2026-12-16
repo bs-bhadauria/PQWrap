@@ -1,0 +1,7 @@
+/target/
+/results/
+*.rdb
+*.sqlite
+*.db
+.git/
+Resources/

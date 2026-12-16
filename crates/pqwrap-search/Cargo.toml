@@ -1,0 +1,13 @@
+[package]
+name = "pqwrap-search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pqwrap-core = { path = "../pqwrap-core" }
+thiserror.workspace = true
+sha3.workspace = true
+hmac.workspace = true
+roaring.workspace = true
+redb.workspace = true

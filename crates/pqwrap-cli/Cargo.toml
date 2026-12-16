@@ -1,0 +1,21 @@
+[package]
+name = "pqwrap-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "pqwrap"
+path = "src/main.rs"
+
+[dependencies]
+pqwrap-core = { path = "../pqwrap-core" }
+pqwrap-storage = { path = "../pqwrap-storage" }
+pqwrap-search = { path = "../pqwrap-search" }
+anyhow.workspace = true
+tokio.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

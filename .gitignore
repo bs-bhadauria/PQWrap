@@ -1,0 +1,12 @@
+/target/
+/web/node_modules/
+/web/.next/
+**/*.rs.bk
+.env
+*.rdb
+*.sqlite
+*.db
+results/*.csv
+results/*.json
+results/*.png
+.DS_Store

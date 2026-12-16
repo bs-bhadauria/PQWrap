@@ -1,0 +1,101 @@
+# PQWrap — Zero-Knowledge Post-Quantum Envelope Re-Wrapper & Searchable Cloud Storage Engine
+
+**PQWrap** upgrades existing brownfield cloud objects (encrypted with classical RSA-2048/ECC Data Encryption Keys) to quantum-resistant hybrid encryption (`X25519 + ML-KEM-768`, FIPS 203) **in-place**—transferring only the compact cryptographic envelope (`~8.6 KB`) without downloading or re-encrypting the payload—while building a **tenant-isolated, quantum-safe blind index** (`HMAC-SHA3-256` + `RoaringBitmap`) and emitting `ML-DSA-65`-signed Cryptographic Bill of Materials (CBOM) proofs.
+
+---
+
+## Architecture
+
+| Crate | Purpose | Key Primitives |
+| :--- | :--- | :--- |
+| [`pqwrap-core`](crates/pqwrap-core/src/lib.rs) | `PQENV1` binary framing, hybrid KEM, `ML-DSA-65` signing, `zeroize`, CBOM | `x25519-dalek`, `ml-kem`, `ml-dsa`, `hkdf`, `sha3`, `aes-gcm`, `zeroize` |
+| [`pqwrap-storage`](crates/pqwrap-storage/src/lib.rs) | S3/MinIO/R2/SeaweedFS adapter, `Range` header fetch, `.pqenv` re-wrap, byte-meter | `aws-sdk-s3`, `TransferMeter` |
+| [`pqwrap-search`](crates/pqwrap-search/src/lib.rs) | Tenant-scoped blind index & boolean query engine (`AND` / `OR` / `NOT`) | `HMAC-SHA3-256`, `redb`, `roaring` |
+| [`pqwrap-cli`](crates/pqwrap-cli/src/main.rs) | Self-hosted CLI & reproducible benchmark runner (`pqwrap`) | `clap`, `tokio` |
+| [`pqwrap-api`](crates/pqwrap-api/src/lib.rs) | Multi-tenant SaaS REST API gateway & usage metering | `axum`, `tokio` |
+
+### Day-1 Multi-Tenant Hooks
+1. **Explicit `tenant_id` propagation** across every core, storage, search, CLI, and API call.
+2. **Composite-key partitioning** `(tenant_id, token_hmac)` and `(tenant_id, doc_id)` in `redb`.
+3. **Per-tenant salt & key isolation:** `HMAC-SHA3-256(K_index, len(tenant_id) || tenant_id || tenant_salt || len(token) || token)` ensures identical keywords across tenants are cryptographically unlinkable.
+
+---
+
+## Quick Start (CLI & Docker)
+
+### Native Rust Build
+```bash
+cargo build --release --workspace
+cargo test -p pqwrap-core -p pqwrap-search -p pqwrap-api
+```
+
+### Docker Release (`pqwrap:0.1.0`)
+```bash
+docker build -t pqwrap:0.1.0 .
+docker run --rm pqwrap:0.1.0 --help
+```
+
+### CLI Commands
+```bash
+# Index encrypted object metadata under a tenant
+pqwrap index --db pqwrap_index.rdb --tenant acme-corp --key "archive/inv-2026.enc" --text "invoice 2026 confidential"
+
+# Query the blind index (boolean AND / OR / NOT)
+pqwrap search --db pqwrap_index.rdb --tenant acme-corp --query "invoice AND 2026 NOT draft"
+
+# Run S3 migration A/B benchmark (PQWrap In-Place vs. Full Re-Encryption)
+pqwrap bench-migration --endpoint http://127.0.0.1:9000 --out results/migration_bench.json
+
+# Run blind-index search scale benchmark (10k -> 1M docs)
+pqwrap bench-search --include-1m --out results/search_bench.json
+```
+
+---
+
+## Multi-Tenant SaaS API (`pqwrap-api`)
+
+Start the API server (`0.0.0.0:8080`):
+```bash
+cargo run --release --bin pqwrap-api
+```
+
+| Method & Route | Description |
+| :--- | :--- |
+| `GET /health` | Liveness & version check |
+| `POST /v1/tenants/{tenant_id}/provision` | Provision isolated hybrid KEM, `ML-DSA-65`, and blind-index keys |
+| `POST /v1/tenants/{tenant_id}/index` | Index document tokens under tenant's blind index |
+| `GET /v1/tenants/{tenant_id}/search?q=...` | Execute tenant-scoped boolean blind-index search |
+| `POST /v1/tenants/{tenant_id}/rewrap` | Re-wrap object envelope into `PQENV1` & emit signed CBOM |
+| `GET /v1/tenants/{tenant_id}/cbom` | Retrieve `ML-DSA-65`-signed CBOM audit log |
+| `GET /v1/tenants/{tenant_id}/usage` | Retrieve tenant usage & billing counters |
+
+---
+
+## Empirical Benchmarks
+
+### 1. Cryptographic Microbenchmarks (`pqwrap-core`, Criterion Release)
+| Primitive / Operation | Median Latency |
+| :--- | ---: |
+| `x25519_encaps` | 37.0 µs |
+| `mlkem768_encaps` | 37.8 µs |
+| `mlkem768_decaps` | 47.2 µs |
+| `hkdf_sha3_256_derive` | 3.02 µs |
+| `mldsa65_sign_header` | 686.6 µs |
+| `mldsa65_verify_header` | 41.1 µs |
+| `full_rewrap_signed_pqenv1` | 558.5 µs |
+| `full_unwrap_verify_pqenv1` | 139.1 µs |
+
+### 2. S3 Migration A/B Benchmark (SeaweedFS 4.58 S3)
+| Object Size | PQWrap Bytes | Baseline Bytes | Bandwidth Savings ($\eta_{\text{BW}}$) | PQWrap p50 | Baseline p50 | Speedup |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **10 KB** | 8,637 B | 25,374 B | 65.9612% | 5.26 ms | 4.42 ms | 0.8x |
+| **1 MB** | 8,637 B | 2,102,046 B | 99.5891% | 4.90 ms | 16.59 ms | 3.4x |
+| **10 MB** | 8,637 B | 20,976,414 B | **99.9588%** | 5.42 ms | 90.67 ms | **16.7x** |
+| **100 MB** | 8,637 B | 209,720,094 B | **99.9959%** | 7.06 ms | 960.83 ms | **136.0x** |
+
+### 3. Blind-Index Search Scale Benchmark (`redb` + `RoaringBitmap`)
+| Indexed Docs | Index Time | DB Size | Query p50 | Query p95 | Query p99 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **10,000** | 133.9 ms | 2,580 KB | 0.063 ms | 0.095 ms | 0.109 ms |
+| **100,000** | 882.3 ms | 16,972 KB | 0.323 ms | 0.462 ms | 0.555 ms |
+| **1,000,000** | 10,206.0 ms | 132,108 KB | **4.953 ms** | 5.837 ms | **9.393 ms** |
