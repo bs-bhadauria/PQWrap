@@ -52,7 +52,8 @@ pqwrap bench-search --include-1m --out results/search_bench.json
 
 ---
 
-## Multi-Tenant SaaS API (`pqwrap-api`)
+### Multi-Tenant SaaS API (`pqwrap-api`)
+> See [docs/USER_GUIDE.md](docs/USER_GUIDE.md) for a step-by-step organization setup and deployment walkthrough.
 
 Start the API server (`0.0.0.0:8080`):
 ```bash
@@ -85,13 +86,23 @@ cargo run --release --bin pqwrap-api
 | `full_rewrap_signed_pqenv1` | 558.5 µs |
 | `full_unwrap_verify_pqenv1` | 139.1 µs |
 
-### 2. S3 Migration A/B Benchmark (SeaweedFS 4.58 S3)
+### 2. S3 Migration A/B Benchmarks
+
+#### A. Live Cloud Storage (Backblaze B2 `us-east-005` over Internet)
 | Object Size | PQWrap Bytes | Baseline Bytes | Bandwidth Savings ($\eta_{\text{BW}}$) | PQWrap p50 | Baseline p50 | Speedup |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **10 KB** | 8,637 B | 25,374 B | 65.9612% | 5.26 ms | 4.42 ms | 0.8x |
-| **1 MB** | 8,637 B | 2,102,046 B | 99.5891% | 4.90 ms | 16.59 ms | 3.4x |
-| **10 MB** | 8,637 B | 20,976,414 B | **99.9588%** | 5.42 ms | 90.67 ms | **16.7x** |
-| **100 MB** | 8,637 B | 209,720,094 B | **99.9959%** | 7.06 ms | 960.83 ms | **136.0x** |
+| **10 KB** | 8,637 B | 25,374 B | 65.9612% | 1,341.37 ms | 1,901.02 ms | 1.4x |
+| **1 MB** | 8,637 B | 2,102,046 B | 99.5891% | 1,624.54 ms | 4,034.57 ms | 2.5x |
+| **10 MB** | 8,637 B | 20,976,414 B | **99.9588%** | 1,717.07 ms | 19,615.18 ms | **11.4x** |
+| **100 MB** | 8,637 B | 209,720,094 B | **99.9959%** | **1,770.24 ms** | **141,481.93 ms** | **79.9x** |
+
+#### B. Local S3-Compatible Storage (SeaweedFS 4.58)
+| Object Size | PQWrap Bytes | Baseline Bytes | Bandwidth Savings ($\eta_{\text{BW}}$) | PQWrap p50 | Baseline p50 | Speedup |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **10 KB** | 8,637 B | 25,374 B | 65.9612% | 5.00 ms | 4.37 ms | 0.9x |
+| **1 MB** | 8,637 B | 2,102,046 B | 99.5891% | 4.43 ms | 16.37 ms | 3.7x |
+| **10 MB** | 8,637 B | 20,976,414 B | **99.9588%** | 8.71 ms | 114.70 ms | **13.2x** |
+| **100 MB** | 8,637 B | 209,720,094 B | **99.9959%** | **7.33 ms** | **1,019.16 ms** | **139.0x** |
 
 ### 3. Blind-Index Search Scale Benchmark (`redb` + `RoaringBitmap`)
 | Indexed Docs | Index Time | DB Size | Query p50 | Query p95 | Query p99 |
