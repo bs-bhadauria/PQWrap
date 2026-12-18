@@ -5,6 +5,7 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use aws_config::BehaviorVersion;
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::{Credentials, Region};
+use aws_sdk_s3::error::DisplayErrorContext;
 use aws_sdk_s3::primitives::ByteStream;
 use ml_dsa::{MlDsa65, SigningKey, VerifyingKey};
 use pqwrap_core::{
@@ -209,16 +210,18 @@ impl S3StorageAdapter {
     }
 
     pub async fn ensure_bucket(&self, bucket: &str) -> Result<()> {
-        let exists = self.client.head_bucket().bucket(bucket).send().await.is_ok();
-        if !exists {
-            self.client
-                .create_bucket()
-                .bucket(bucket)
-                .send()
-                .await
-                .map_err(|e| StorageError::S3(e.to_string()))?;
+        match self.client.head_bucket().bucket(bucket).send().await {
+            Ok(_) => Ok(()),
+            Err(_) => {
+                self.client
+                    .create_bucket()
+                    .bucket(bucket)
+                    .send()
+                    .await
+                    .map_err(|e| StorageError::S3(format!("{}", DisplayErrorContext(&e))))?;
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     /// Generates and uploads a simulated brownfield legacy object (`[LegacyHeader || 12B Nonce || AES-256-GCM(plaintext)]`).
@@ -231,18 +234,30 @@ impl S3StorageAdapter {
     ) -> Result<SeededObjectInfo> {
         let mut plaintext = vec![0u8; plaintext_size];
         rand::thread_rng().fill_bytes(&mut plaintext);
-        let plaintext_sha256: [u8; 32] = Sha256::digest(&plaintext).into();
+        self.seed_legacy_bytes(bucket, key, &plaintext, legacy_rsa)
+            .await
+    }
+
+    /// Encrypts and uploads caller-supplied plaintext bytes as a brownfield legacy RSA-2048 object.
+    pub async fn seed_legacy_bytes(
+        &self,
+        bucket: &str,
+        key: &str,
+        plaintext: &[u8],
+        legacy_rsa: &LegacyRsaKeyPair,
+    ) -> Result<SeededObjectInfo> {
+        let plaintext_sha256: [u8; 32] = Sha256::digest(plaintext).into();
 
         let mut dek = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut dek);
         let mut nonce_bytes = [0u8; 12];
         rand::thread_rng().fill_bytes(&mut nonce_bytes);
 
-        let cipher = Aes256Gcm::new_from_slice(&dek).map_err(|_| StorageError::PayloadDecryptFailed)?;
+        let cipher =
+            Aes256Gcm::new_from_slice(&dek).map_err(|_| StorageError::PayloadDecryptFailed)?;
         let ct = cipher
-            .encrypt(Nonce::from_slice(&nonce_bytes), plaintext.as_slice())
+            .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
             .map_err(|_| StorageError::PayloadDecryptFailed)?;
-        drop(plaintext);
 
         let mut payload_body = Vec::with_capacity(12 + ct.len());
         payload_body.extend_from_slice(&nonce_bytes);

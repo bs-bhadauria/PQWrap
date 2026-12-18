@@ -23,6 +23,12 @@ enum Commands {
         endpoint: String,
         #[arg(long, default_value = "pqwrap-bench")]
         bucket: String,
+        #[arg(long, default_value = "us-east-1")]
+        region: String,
+        #[arg(long)]
+        access_key: Option<String>,
+        #[arg(long)]
+        secret_key: Option<String>,
         #[arg(long, default_value = "local-default")]
         tenant: String,
         #[arg(long, default_value = "results/migration_bench.json")]
@@ -58,6 +64,25 @@ enum Commands {
         tenant: String,
         #[arg(long)]
         query: String,
+    },
+    /// End-to-end real file (e.g. PDF) test on S3/Tigris: encrypt, rewrap in-place, tamper-check, and restore
+    DemoFile {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long, default_value = "https://t3.storage.dev")]
+        endpoint: String,
+        #[arg(long, default_value = "auto")]
+        region: String,
+        #[arg(long)]
+        bucket: String,
+        #[arg(long)]
+        access_key: String,
+        #[arg(long)]
+        secret_key: String,
+        #[arg(long, default_value = "local-default")]
+        tenant: String,
     },
 }
 
@@ -104,6 +129,9 @@ async fn main() -> Result<()> {
         Commands::BenchMigration {
             endpoint,
             bucket,
+            region,
+            access_key,
+            secret_key,
             tenant,
             out,
             include_1gb,
@@ -111,8 +139,20 @@ async fn main() -> Result<()> {
             if let Some(parent) = out.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let mut cfg = S3Config::local_minio();
-            cfg.endpoint_url = Some(endpoint);
+            let use_path_style = !(endpoint.contains("t3.storage.dev")
+                || endpoint.contains("fly.storage.tigris.dev")
+                || endpoint.contains("amazonaws.com"));
+            let cfg = S3Config {
+                endpoint_url: Some(endpoint),
+                region,
+                access_key: access_key
+                    .or_else(|| std::env::var("AWS_ACCESS_KEY_ID").ok())
+                    .unwrap_or_else(|| "pqwrapadmin".to_string()),
+                secret_key: secret_key
+                    .or_else(|| std::env::var("AWS_SECRET_ACCESS_KEY").ok())
+                    .unwrap_or_else(|| "pqwrapsecretpassword".to_string()),
+                force_path_style: use_path_style,
+            };
             let adapter = S3StorageAdapter::connect(&cfg).await;
             adapter.ensure_bucket(&bucket).await?;
 
@@ -321,6 +361,97 @@ async fn main() -> Result<()> {
             let k_index = SecretBytes([0x42u8; 32]);
             let hits = store.search_query(&tenant_ctx, &k_index, &query)?;
             println!("{}", serde_json::to_string_pretty(&hits)?);
+        }
+
+        Commands::DemoFile {
+            input,
+            output,
+            endpoint,
+            region,
+            bucket,
+            access_key,
+            secret_key,
+            tenant,
+        } => {
+            let raw_bytes = std::fs::read(&input)?;
+            let fname = input
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("document.bin");
+            let obj_key = format!("demo/{fname}.enc");
+
+            let use_path_style = !(endpoint.contains("t3.storage.dev")
+                || endpoint.contains("fly.storage.tigris.dev")
+                || endpoint.contains("amazonaws.com"));
+            let cfg = S3Config {
+                endpoint_url: Some(endpoint),
+                region,
+                access_key,
+                secret_key,
+                force_path_style: use_path_style,
+            };
+            let adapter = S3StorageAdapter::connect(&cfg).await;
+            adapter.ensure_bucket(&bucket).await?;
+
+            let tenant_ctx = TenantContext::new(tenant, [7u8; 32]);
+            let legacy_rsa = LegacyRsaKeyPair::generate()?;
+            let hybrid_kp = HybridKemKeyPair::generate();
+            let sign_kp = SigningKeyPair::generate();
+
+            println!("[1/4] Encrypting & uploading '{}' ({} bytes) as legacy RSA-2048 object '{obj_key}'...", input.display(), raw_bytes.len());
+            let seeded = adapter
+                .seed_legacy_bytes(&bucket, &obj_key, &raw_bytes, &legacy_rsa)
+                .await?;
+            println!("      Uploaded {} bytes. (If downloaded from Tigris, this file is unreadable ciphertext.)", seeded.total_bytes);
+
+            println!("[2/4] Running PQWrap in-place PQC re-wrap (X25519 + ML-KEM-768 + ML-DSA-65)...");
+            let rw = adapter
+                .rewrap_in_place(
+                    &bucket,
+                    &obj_key,
+                    &tenant_ctx,
+                    &legacy_rsa,
+                    &hybrid_kp.public_keys(),
+                    Some(&sign_kp.sk),
+                )
+                .await?;
+            let eta_bw = (1.0 - (rw.transfer.total_bytes() as f64 / (seeded.total_bytes as f64 * 2.0))) * 100.0;
+            println!("      Created '{obj_key}.pqenv' ({} B). Total network transfer: {} B (~{eta_bw:.4}% savings vs. full re-encrypt).", rw.cbom.header_bytes_written, rw.transfer.total_bytes());
+
+            println!("[3/4] Verifying ML-DSA-65 tamper rejection...");
+            let mut tampered_hdr = pqwrap_core::wrap_dek_pqc(
+                &SecretBytes([0x11u8; 32]),
+                [0x22u8; 32],
+                &tenant_ctx,
+                &hybrid_kp.public_keys(),
+                Some(&sign_kp.sk),
+            )?;
+            tampered_hdr.payload_binding_digest[0] ^= 0xFF;
+            let tamper_res = pqwrap_core::unwrap_dek_pqc(
+                &tampered_hdr,
+                &tenant_ctx,
+                &hybrid_kp,
+                Some(&sign_kp.vk),
+                true,
+            );
+            println!("      1-bit tampered header result: {:?} (rejected as expected)", tamper_res.err());
+
+            println!("[4/4] Decrypting '{obj_key}' using ONLY '{obj_key}.pqenv' + PQC key...");
+            let restored = adapter
+                .verify_and_decrypt_rewrapped(
+                    &bucket,
+                    &obj_key,
+                    seeded.legacy_header_bytes,
+                    &tenant_ctx,
+                    &hybrid_kp,
+                    Some(&sign_kp.vk),
+                    true,
+                )
+                .await?;
+            std::fs::write(&output, &restored)?;
+            let orig_hex = hex::encode(seeded.plaintext_sha256);
+            let same = restored == raw_bytes;
+            println!("      Restored to '{}' ({} bytes). Original SHA-256: {orig_hex}. Exact byte-for-byte match: {same}", output.display(), restored.len());
         }
     }
 

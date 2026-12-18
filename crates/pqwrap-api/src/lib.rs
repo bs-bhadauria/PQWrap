@@ -95,6 +95,31 @@ pub struct RewrapRequest {
     pub secret_key: Option<String>,
 }
 
+#[derive(Deserialize)]
+pub struct SeedLegacyRequest {
+    pub object_key: String,
+    #[serde(default)]
+    pub payload_size_bytes: Option<usize>,
+    pub bucket: String,
+    #[serde(default)]
+    pub endpoint_url: Option<String>,
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default)]
+    pub access_key: Option<String>,
+    #[serde(default)]
+    pub secret_key: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SeedLegacyResponse {
+    tenant_id: String,
+    bucket: String,
+    object_key: String,
+    total_bytes: usize,
+    legacy_header_bytes: usize,
+}
+
 #[derive(Serialize)]
 struct RewrapResponse {
     tenant_id: String,
@@ -228,6 +253,70 @@ async fn search_documents(
     }))
 }
 
+fn build_s3_config(
+    endpoint_url: Option<String>,
+    region: Option<String>,
+    access_key: Option<String>,
+    secret_key: Option<String>,
+) -> S3Config {
+    let mut cfg = S3Config::local_minio();
+    if let Some(ep) = endpoint_url
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("PQWRAP_S3_ENDPOINT").ok())
+    {
+        let normalized = if ep.starts_with("http://") || ep.starts_with("https://") {
+            ep
+        } else {
+            format!("https://{ep}")
+        };
+        cfg.endpoint_url = Some(normalized);
+    }
+    if let Some(reg) = region
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("PQWRAP_S3_REGION").ok())
+    {
+        cfg.region = reg;
+    }
+    if let Some(ak) = access_key
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("AWS_ACCESS_KEY_ID").ok())
+    {
+        cfg.access_key = ak;
+    }
+    if let Some(sk) = secret_key
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("AWS_SECRET_ACCESS_KEY").ok())
+    {
+        cfg.secret_key = sk;
+    }
+    cfg
+}
+
+async fn seed_legacy_object(
+    State(state): State<Arc<AppState>>,
+    AxumPath(tenant_id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(req): Json<SeedLegacyRequest>,
+) -> Result<Json<SeedLegacyResponse>, (StatusCode, String)> {
+    let tenant = authenticate_tenant(&state, &tenant_id, &headers)?;
+    let cfg = build_s3_config(req.endpoint_url, req.region, req.access_key, req.secret_key);
+    let adapter = S3StorageAdapter::connect(&cfg).await;
+    let size = req.payload_size_bytes.unwrap_or(1_048_576);
+
+    let info = adapter
+        .seed_legacy_object(&req.bucket, &req.object_key, size, &tenant.legacy_rsa)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+
+    Ok(Json(SeedLegacyResponse {
+        tenant_id,
+        bucket: req.bucket,
+        object_key: info.object_key,
+        total_bytes: info.total_bytes,
+        legacy_header_bytes: info.legacy_header_bytes,
+    }))
+}
+
 async fn rewrap_object(
     State(state): State<Arc<AppState>>,
     AxumPath(tenant_id): AxumPath<String>,
@@ -237,23 +326,7 @@ async fn rewrap_object(
     let tenant = authenticate_tenant(&state, &tenant_id, &headers)?;
 
     if let Some(bucket) = req.bucket.filter(|b| !b.trim().is_empty()) {
-        let mut cfg = S3Config::local_minio();
-        if let Some(ep) = req
-            .endpoint_url
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| std::env::var("PQWRAP_S3_ENDPOINT").ok())
-        {
-            cfg.endpoint_url = Some(ep);
-        }
-        if let Some(reg) = req.region.filter(|s| !s.trim().is_empty()) {
-            cfg.region = reg;
-        }
-        if let Some(ak) = req.access_key.filter(|s| !s.trim().is_empty()) {
-            cfg.access_key = ak;
-        }
-        if let Some(sk) = req.secret_key.filter(|s| !s.trim().is_empty()) {
-            cfg.secret_key = sk;
-        }
+        let cfg = build_s3_config(req.endpoint_url, req.region, req.access_key, req.secret_key);
 
         let adapter = S3StorageAdapter::connect(&cfg).await;
         let metrics = adapter
@@ -400,6 +473,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/tenants/{tenant_id}/provision", post(provision_tenant))
         .route("/v1/tenants/{tenant_id}/index", post(index_document))
         .route("/v1/tenants/{tenant_id}/search", get(search_documents))
+        .route("/v1/tenants/{tenant_id}/seed-legacy", post(seed_legacy_object))
         .route("/v1/tenants/{tenant_id}/rewrap", post(rewrap_object))
         .route("/v1/tenants/{tenant_id}/cbom", get(get_cbom))
         .route("/v1/tenants/{tenant_id}/usage", get(get_usage))

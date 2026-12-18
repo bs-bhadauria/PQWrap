@@ -51,14 +51,22 @@
 
     <section class="grid-2">
       <form onsubmit="rewrapObject(event)" class="card" style="display:flex;flex-direction:column;gap:10px;">
-        <h2 style="margin:0;font-size:16px;">In-Place PQC Envelope Re-Wrap</h2>
-        <input id="objKey" value="s3://acme-archive/2026/contract.pdf" placeholder="Object Key" />
-        <input id="objSize" value="104857600" placeholder="Payload Size (bytes, envelope-only mode)" />
+        <h2 style="margin:0;font-size:16px;">In-Place PQC Envelope Re-Wrap (S3 / Backblaze B2)</h2>
+        <input id="objKey" value="2026/contract.pdf" placeholder="Object Key (e.g. 2026/contract.pdf)" />
+        <input id="objSize" value="1048576" placeholder="Payload Size (bytes)" />
         <div style="display:flex;gap:8px;">
-          <input id="s3Bucket" placeholder="S3 Bucket (optional for live S3)" />
-          <input id="s3Endpoint" placeholder="S3 Endpoint (e.g. http://127.0.0.1:9000)" />
+          <input id="s3Bucket" placeholder="Bucket Name (optional for live S3/B2)" />
+          <input id="s3Endpoint" placeholder="Endpoint (e.g. s3.us-west-004.backblazeb2.com)" />
         </div>
-        <button type="submit">Upgrade Envelope to PQENV1</button>
+        <div style="display:flex;gap:8px;">
+          <input id="s3Region" placeholder="Region (e.g. us-west-004)" />
+          <input id="s3AccessKey" placeholder="Access Key / keyID" />
+          <input id="s3SecretKey" type="password" placeholder="Secret Key / applicationKey" />
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button type="button" onclick="seedLegacyObject()" class="teal" style="flex:1;">Seed Legacy RSA Object</button>
+          <button type="submit" style="flex:1;">Upgrade Envelope to PQENV1</button>
+        </div>
         <div id="rewrapMsg" style="font-size:13px;color:#38bdf8;"></div>
       </form>
 
@@ -144,19 +152,50 @@
       }
     }
 
-    async function rewrapObject(e) {
-      e.preventDefault();
+    function s3Payload() {
       const bucket = document.getElementById("s3Bucket").value.trim();
       const endpoint = document.getElementById("s3Endpoint").value.trim();
+      const region = document.getElementById("s3Region").value.trim();
+      const accessKey = document.getElementById("s3AccessKey").value.trim();
+      const secretKey = document.getElementById("s3SecretKey").value.trim();
+      return {
+        object_key: document.getElementById("objKey").value.trim(),
+        payload_size_bytes: Number(document.getElementById("objSize").value) || 1048576,
+        bucket: bucket || null,
+        endpoint_url: endpoint || null,
+        region: region || null,
+        access_key: accessKey || null,
+        secret_key: secretKey || null,
+      };
+    }
+
+    async function seedLegacyObject() {
+      const payload = s3Payload();
+      if (!payload.bucket) {
+        document.getElementById("rewrapMsg").textContent = "Enter Bucket Name, Endpoint, Region, and Keys first.";
+        return;
+      }
+      document.getElementById("rewrapMsg").textContent = "Seeding legacy RSA-2048 object...";
+      const res = await fetch(`/v1/tenants/${tid()}/seed-legacy`, {
+        method: "POST",
+        headers: { ...authHeaders(), "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) {
+        const d = await res.json();
+        document.getElementById("rewrapMsg").textContent = `Seeded legacy object '${d.object_key}' (${d.total_bytes} B) in ${d.bucket}`;
+      } else {
+        document.getElementById("rewrapMsg").textContent = await res.text();
+      }
+    }
+
+    async function rewrapObject(e) {
+      e.preventDefault();
+      document.getElementById("rewrapMsg").textContent = "Upgrading envelope...";
       const res = await fetch(`/v1/tenants/${tid()}/rewrap`, {
         method: "POST",
         headers: { ...authHeaders(), "content-type": "application/json" },
-        body: JSON.stringify({
-          object_key: document.getElementById("objKey").value,
-          payload_size_bytes: Number(document.getElementById("objSize").value) || 10485760,
-          bucket: bucket || null,
-          endpoint_url: endpoint || null,
-        }),
+        body: JSON.stringify(s3Payload()),
       });
       if (res.ok) {
         const d = await res.json();
